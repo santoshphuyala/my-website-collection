@@ -1,0 +1,416 @@
+# =====================================================================
+#  Universal Build & Sign  –  Santosh Phuyal
+#  Auto-detects the project type and builds + signs it:
+#    Android : Flutter | React Native / Capacitor (android/ folder) | Native Gradle
+#    Windows : Tauri | Python (PyInstaller) | Flutter Windows  (+ Inno Setup .iss if present)
+#  No changes to build.gradle / tauri.conf.json are needed – signing is done after the build.
+#
+#  Secrets used : ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+#                 ANDROID_KEY_PASSWORD, WINDOWS_PFX_BASE64, WINDOWS_PFX_PASSWORD
+#  Optional repo variables (Settings > Secrets and variables > Actions > Variables):
+#    BUILD_ANDROID=false   / BUILD_WINDOWS=false   -> skip that platform
+#    PYTHON_ENTRY=src/myapp.py                      -> Python start file (if auto-detect is wrong)
+#    PYTHON_VERSION=3.12   NODE_VERSION=20   JAVA_VERSION=17
+# =====================================================================
+name: Build & Sign
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.gitignore']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sign-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      android: ${{ steps.d.outputs.android }}
+      android_dir: ${{ steps.d.outputs.android_dir }}
+      windows: ${{ steps.d.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: d
+        env:
+          BUILD_ANDROID: ${{ vars.BUILD_ANDROID }}
+          BUILD_WINDOWS: ${{ vars.BUILD_WINDOWS }}
+        run: |
+          android=none; android_dir=.; windows=none
+
+          # ---- Android ----
+          if [ -f pubspec.yaml ] && [ -d android ]; then
+            android=flutter
+          elif [ -d src-tauri/gen/android ]; then
+            android=none                                   # Tauri mobile: not supported here
+          elif [ -f android/gradlew ] && [ -f package.json ]; then
+            android=js; android_dir=android                # React Native / Capacitor
+          elif [ -f android/gradlew ]; then
+            android=gradle; android_dir=android
+          elif [ -f gradlew ] && git ls-files | grep -q 'src/main/AndroidManifest.xml$'; then
+            android=gradle; android_dir=.
+          fi
+
+          # ---- Windows ----
+          if [ -f src-tauri/tauri.conf.json ] || [ -f src-tauri/Cargo.toml ]; then
+            windows=tauri
+          elif [ -f pubspec.yaml ] && [ -d windows/runner ]; then
+            windows=flutter
+          elif [ -n "$(git ls-files -- ':(glob)*.py' ':(glob)*.spec' 'src/main.py' 'src/app.py')" ]; then
+            windows=python
+          fi
+
+          [ "$BUILD_ANDROID" = "false" ] && android=none
+          [ "$BUILD_WINDOWS" = "false" ] && windows=none
+
+          echo "android=$android"         >> "$GITHUB_OUTPUT"
+          echo "android_dir=$android_dir" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows"         >> "$GITHUB_OUTPUT"
+          {
+            echo "### Detected project type"
+            echo "| Platform | Type |"; echo "|---|---|"
+            echo "| Android | \`$android\` |"
+            echo "| Windows | \`$windows\` |"
+            [ "$android$windows" = "nonenone" ] && echo "" && echo "Nothing to build in this repo – skipping."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Android=$android ($android_dir)  Windows=$windows"
+
+  # ------------------------------------------------------------------
+  android:
+    needs: detect
+    if: needs.detect.outputs.android != 'none'
+    runs-on: ubuntu-latest
+    env:
+      KIND: ${{ needs.detect.outputs.android }}
+      ADIR: ${{ needs.detect.outputs.android_dir }}
+      SIGN_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      SIGN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      SIGN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ vars.JAVA_VERSION || '17' }}
+
+      - if: env.KIND == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - if: env.KIND == 'js'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ vars.NODE_VERSION || '20' }}
+
+      - name: Decode keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KS_B64" ]; then echo "::error::Secret ANDROID_KEYSTORE_BASE64 is missing"; exit 1; fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KS=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          # Also place a copy next to each app module, in case build.gradle already has a signingConfig
+          grep -rlE --include=build.gradle --include=build.gradle.kts --exclude-dir=node_modules --exclude-dir=.git \
+               'com\.android\.application' . | while read -r f; do
+            cp "$RUNNER_TEMP/release.jks" "$(dirname "$f")/android-release.jks"
+          done || true
+
+      - name: Build release
+        run: |
+          case "$KIND" in
+            flutter)
+              flutter pub get
+              flutter build apk --release
+              flutter build appbundle --release
+              ;;
+            js)
+              if   [ -f package-lock.json ]; then npm ci
+              elif [ -f yarn.lock ];        then corepack enable && (yarn install --frozen-lockfile || yarn install)
+              elif [ -f pnpm-lock.yaml ];   then corepack enable && pnpm install --frozen-lockfile
+              else npm install; fi
+              if ls capacitor.config.* >/dev/null 2>&1; then
+                npm run build --if-present
+                npx cap sync android
+              fi
+              cd android && chmod +x gradlew && ./gradlew assembleRelease bundleRelease --no-daemon
+              ;;
+            gradle)
+              cd "$ADIR" && chmod +x gradlew && ./gradlew assembleRelease bundleRelease --no-daemon
+              ;;
+          esac
+
+      - name: Sign APK / AAB
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "Using build-tools: $BT"
+          mkdir -p signed-out
+          find . -type f \( -name '*.apk' -o -name '*.aab' \) -iname '*release*' -path '*/outputs/*' \
+               -not -path '*/node_modules/*' -not -path './signed-out/*' | sort > "$RUNNER_TEMP/files.txt"
+          cat "$RUNNER_TEMP/files.txt"
+          while read -r f; do
+            name=$(basename "$f"); name="${name/-unsigned/}"
+            [ -e "signed-out/$name" ] && continue
+            case "$f" in
+              *.apk)
+                "$BT/zipalign" -p -f 4 "$f" "$RUNNER_TEMP/aligned.apk"
+                "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$SIGN_KEY_ALIAS" \
+                  --ks-pass env:SIGN_STORE_PASSWORD --key-pass env:SIGN_KEY_PASSWORD \
+                  --out "signed-out/$name" "$RUNNER_TEMP/aligned.apk"
+                "$BT/apksigner" verify --print-certs "signed-out/$name" | head -2
+                ;;
+              *.aab)
+                cp "$f" "signed-out/$name"
+                zip -q -d "signed-out/$name" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.EC' 'META-INF/*.DSA' 'META-INF/*.MF' || true
+                jarsigner -keystore "$KS" -storepass:env SIGN_STORE_PASSWORD -keypass:env SIGN_KEY_PASSWORD \
+                  -sigalg SHA256withRSA -digestalg SHA-256 "signed-out/$name" "$SIGN_KEY_ALIAS"
+                ;;
+            esac
+            echo "Signed: $name"
+          done < "$RUNNER_TEMP/files.txt"
+          rm -f signed-out/*.idsig
+          if [ -z "$(ls -A signed-out)" ]; then echo "::error::No release APK/AAB was produced"; exit 1; fi
+          ls -la signed-out
+
+      - name: Remove keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/release.jks"
+          find . -name android-release.jks -not -path './.git/*' -delete || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-signed
+          path: signed-out/
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  windows:
+    needs: detect
+    if: needs.detect.outputs.windows != 'none'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      KIND: ${{ needs.detect.outputs.windows }}
+      APP_NAME: ${{ github.event.repository.name }}
+      PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup code signing
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+        run: |
+          if (-not $env:PFX_B64) { Write-Host "::error::Secret WINDOWS_PFX_BASE64 is missing"; exit 1 }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $st = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+                 Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $st) { Write-Host "::error::signtool.exe not found"; exit 1 }
+          $helper = Join-Path $env:RUNNER_TEMP "sign.ps1"
+          $code = @'
+          param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Files)
+          foreach ($f in $Files) {
+            if (-not $f -or -not (Test-Path $f)) { continue }
+            if ((Get-AuthenticodeSignature $f).Status -ne 'NotSigned') { Write-Host "Already signed: $f"; continue }
+            $done = $false
+            foreach ($ts in 'http://timestamp.digicert.com', 'http://timestamp.sectigo.com') {
+              & $env:SIGNTOOL sign /f $env:PFX_PATH /p $env:PFX_PASSWORD /fd SHA256 /tr $ts /td SHA256 $f
+              if ($LASTEXITCODE -eq 0) { $done = $true; break }
+              Start-Sleep -Seconds 3
+            }
+            if (-not $done) { throw "Signing failed: $f" }
+            Write-Host "Signed: $f"
+          }
+          '@
+          Set-Content -Path $helper -Value $code
+          "SIGNTOOL=$st"     >> $env:GITHUB_ENV
+          "PFX_PATH=$pfx"    >> $env:GITHUB_ENV
+          "SIGN_PS1=$helper" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force signed-out | Out-Null
+
+      # ---------------- Tauri ----------------
+      - if: env.KIND == 'tauri'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: env.KIND == 'tauri'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            . -> target
+
+      - if: env.KIND == 'tauri' && hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ vars.NODE_VERSION || '20' }}
+
+      - name: Build Tauri app
+        if: env.KIND == 'tauri'
+        run: |
+          if (Test-Path package.json) {
+            if (Test-Path pnpm-lock.yaml)    { corepack enable; $pm = 'pnpm'; pnpm install --frozen-lockfile }
+            elseif (Test-Path yarn.lock)     { corepack enable; $pm = 'yarn'; yarn install }
+            elseif (Test-Path package-lock.json) { $pm = 'npm'; npm ci }
+            else                             { $pm = 'npm'; npm install }
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+            if ($pkg.scripts -and $pkg.scripts.tauri) { & $pm run tauri build } else { npx --yes @tauri-apps/cli build }
+          } else {
+            $v1 = Select-String -Path src-tauri/Cargo.toml -Pattern '^\s*tauri\s*=\s*(\{[^}]*version\s*=\s*)?"[\^~=]?1\.' -Quiet
+            if ($v1) { cargo install tauri-cli --version "^1" --locked } else { cargo install tauri-cli --version "^2" --locked }
+            cargo tauri build
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($t in 'src-tauri/target/release', 'target/release') {
+            if (Test-Path "$t/bundle") {
+              Get-ChildItem "$t/bundle" -Recurse -Include *.msi, *.exe | Copy-Item -Destination signed-out
+            }
+            if (Test-Path $t) {
+              Get-ChildItem $t -Filter *.exe | Copy-Item -Destination signed-out
+            }
+          }
+
+      # ---------------- Python ----------------
+      - if: env.KIND == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ vars.PYTHON_VERSION || '3.12' }}
+
+      - name: Build Python exe (PyInstaller)
+        if: env.KIND == 'python'
+        env:
+          PYTHON_ENTRY: ${{ vars.PYTHON_ENTRY }}
+        run: |
+          python -m pip install --upgrade pip
+          if (Test-Path requirements.txt) {
+            pip install -r requirements.txt; if ($LASTEXITCODE -ne 0) { exit 1 }
+          } elseif (Test-Path pyproject.toml) {
+            pip install .; if ($LASTEXITCODE -ne 0) { Write-Host "::warning::'pip install .' failed - continuing" }
+          }
+          pip install pyinstaller; if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $spec = Get-ChildItem -Filter *.spec | Select-Object -First 1
+          if ($spec -and -not $env:PYTHON_ENTRY) {
+            Write-Host "Building from spec file: $($spec.Name)"
+            pyinstaller --noconfirm $spec.Name
+          } else {
+            $entry = $env:PYTHON_ENTRY
+            if (-not $entry) {
+              $cands = @('main.py', 'app.py', 'gui.py', 'run.py', "$env:APP_NAME.py", 'src/main.py', 'src/app.py')
+              $entry = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            if (-not $entry) {
+              $entry = Get-ChildItem -Filter *.py |
+                       Where-Object { Select-String -Path $_.FullName -Pattern '__name__\s*==\s*.__main__.' -Quiet } |
+                       Select-Object -First 1 -ExpandProperty Name
+            }
+            if (-not $entry) { $entry = Get-ChildItem -Filter *.py | Select-Object -First 1 -ExpandProperty Name }
+            if (-not $entry) { Write-Host "::error::No Python start file found. Set repo variable PYTHON_ENTRY."; exit 1 }
+            Write-Host "Entry file: $entry"
+
+            $opts = @('--noconfirm', '--onefile', '--name', $env:APP_NAME)
+            $guiPattern = '^\s*(import|from)\s+(tkinter|customtkinter|ttkbootstrap|PyQt5|PyQt6|PySide2|PySide6|wx|kivy|flet|pygame|webview|eel|dearpygui)\b'
+            $gui = git ls-files '*.py' | Where-Object { Select-String -LiteralPath $_ -Pattern $guiPattern -Quiet }
+            if ($gui) { $opts += '--windowed'; Write-Host "GUI app detected -> --windowed" }
+            $ico = git ls-files '*.ico' | Select-Object -First 1
+            if ($ico) { $opts += @('--icon', $ico) }
+            pyinstaller @opts $entry
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          # sign exe(s) in place (before any installer packs them), then collect
+          Get-ChildItem dist -Recurse -Filter *.exe | ForEach-Object { & $env:SIGN_PS1 $_.FullName }
+          Get-ChildItem dist -Filter *.exe | Copy-Item -Destination signed-out
+          Get-ChildItem dist -Directory | ForEach-Object {
+            Compress-Archive -Path "$($_.FullName)\*" -DestinationPath "signed-out\$($_.Name)-windows.zip" -Force
+          }
+
+      # ---------------- Flutter Windows ----------------
+      - if: env.KIND == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter Windows
+        if: env.KIND == 'flutter'
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $rel = 'build/windows/x64/runner/Release', 'build/windows/runner/Release' |
+                 Where-Object { Test-Path $_ } | Select-Object -First 1
+          Get-ChildItem $rel -Filter *.exe | ForEach-Object { & $env:SIGN_PS1 $_.FullName }
+          Compress-Archive -Path "$rel\*" -DestinationPath "signed-out\$env:APP_NAME-windows.zip" -Force
+
+      # ---------------- Inno Setup (optional) ----------------
+      - name: Build Inno Setup installer (if .iss exists)
+        if: hashFiles('**/*.iss') != ''
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          $out = Join-Path $PWD 'inno-out'
+          foreach ($iss in (git ls-files '*.iss')) {
+            $isccArgs = @("/O$out")
+            $m = Select-String -Path $iss -Pattern '^\s*SignTool\s*=\s*([^\s;]+)' | Select-Object -First 1
+            if ($m) {
+              $name = $m.Matches[0].Groups[1].Value
+              $isccArgs += "/S$name=`$q$env:SIGNTOOL`$q sign /f `$q$env:PFX_PATH`$q /p $env:PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `$f"
+            }
+            Write-Host "Compiling $iss"
+            & $iscc @isccArgs $iss
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          Get-ChildItem $out -Filter *.exe | Copy-Item -Destination signed-out
+
+      # ---------------- Sign everything collected ----------------
+      - name: Sign Windows files
+        run: |
+          $files = @(Get-ChildItem signed-out -Recurse -Include *.exe, *.msi | ForEach-Object FullName)
+          if ($files.Count -gt 0) { & $env:SIGN_PS1 @files }
+          if (-not (Get-ChildItem signed-out)) { Write-Host "::error::No Windows build output found"; exit 1 }
+          Get-ChildItem signed-out | Format-Table Name, Length
+
+      - name: Remove certificate
+        if: always()
+        run: Remove-Item "$env:RUNNER_TEMP\codesign.pfx" -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-signed
+          path: signed-out/
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  release:
+    needs: [android, windows]
+    if: >-
+      startsWith(github.ref, 'refs/tags/') && !cancelled() &&
+      (needs.android.result == 'success' || needs.windows.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true
