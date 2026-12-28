@@ -10,7 +10,7 @@
 #  Optional repo variables (Settings > Secrets and variables > Actions > Variables):
 #    BUILD_ANDROID=false   / BUILD_WINDOWS=false   -> skip that platform
 #    PYTHON_ENTRY=src/myapp.py                      -> Python start file (if auto-detect is wrong)
-#    PYTHON_VERSION=3.12   NODE_VERSION=20   JAVA_VERSION=17
+#    PYTHON_VERSION=3.12   NODE_VERSION=24   JAVA_VERSION=21   (Node/Java are auto-detected if not set)
 # =====================================================================
 name: Build & Sign
 
@@ -36,12 +36,16 @@ jobs:
       android: ${{ steps.d.outputs.android }}
       android_dir: ${{ steps.d.outputs.android_dir }}
       windows: ${{ steps.d.outputs.windows }}
+      node: ${{ steps.d.outputs.node }}
+      java: ${{ steps.d.outputs.java }}
     steps:
       - uses: actions/checkout@v4
       - id: d
         env:
           BUILD_ANDROID: ${{ vars.BUILD_ANDROID }}
           BUILD_WINDOWS: ${{ vars.BUILD_WINDOWS }}
+          NODE_VERSION_VAR: ${{ vars.NODE_VERSION }}
+          JAVA_VERSION_VAR: ${{ vars.JAVA_VERSION }}
         run: |
           android=none; android_dir=.; windows=none
 
@@ -70,6 +74,28 @@ jobs:
           [ "$BUILD_ANDROID" = "false" ] && android=none
           [ "$BUILD_WINDOWS" = "false" ] && windows=none
 
+          # ---- Node version: repo variable > .nvmrc > .node-version > package.json engines.node > latest LTS ----
+          node="$NODE_VERSION_VAR"
+          [ -z "$node" ] && [ -f .nvmrc ]         && node=$(head -1 .nvmrc | tr -d ' \r\n' | sed 's/^v//')
+          [ -z "$node" ] && [ -f .node-version ]  && node=$(head -1 .node-version | tr -d ' \r\n' | sed 's/^v//')
+          [ -z "$node" ] && [ -f package.json ]   && node=$(jq -r '.engines.node // empty' package.json 2>/dev/null || true)
+          [ -z "$node" ] && node="lts/*"
+
+          # ---- Java version: repo variable > from Gradle wrapper (8.5+ -> 21, older -> 17) ----
+          java="$JAVA_VERSION_VAR"
+          if [ -z "$java" ]; then
+            java=17
+            gw=$(find . -path '*/node_modules' -prune -o -name gradle-wrapper.properties -print | head -1)
+            if [ -n "$gw" ]; then
+              gv=$(grep -oE 'gradle-[0-9]+\.[0-9]+' "$gw" | head -1 | sed 's/gradle-//')
+              gmaj=${gv%%.*}; gmin=${gv#*.}
+              if [ -n "$gmaj" ] && { [ "$gmaj" -ge 9 ] || { [ "$gmaj" -eq 8 ] && [ "$gmin" -ge 5 ]; }; }; then java=21; fi
+              echo "Gradle $gv -> Java $java"
+            fi
+          fi
+
+          echo "node=$node"               >> "$GITHUB_OUTPUT"
+          echo "java=$java"               >> "$GITHUB_OUTPUT"
           echo "android=$android"         >> "$GITHUB_OUTPUT"
           echo "android_dir=$android_dir" >> "$GITHUB_OUTPUT"
           echo "windows=$windows"         >> "$GITHUB_OUTPUT"
@@ -78,9 +104,11 @@ jobs:
             echo "| Platform | Type |"; echo "|---|---|"
             echo "| Android | \`$android\` |"
             echo "| Windows | \`$windows\` |"
+            echo "| Node | \`$node\` |"
+            echo "| Java | \`$java\` |"
             [ "$android$windows" = "nonenone" ] && echo "" && echo "Nothing to build in this repo – skipping."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Android=$android ($android_dir)  Windows=$windows"
+          echo "Android=$android ($android_dir)  Windows=$windows  Node=$node  Java=$java"
 
   # ------------------------------------------------------------------
   android:
@@ -99,7 +127,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: ${{ vars.JAVA_VERSION || '17' }}
+          java-version: ${{ needs.detect.outputs.java }}
 
       - if: env.KIND == 'flutter'
         uses: subosito/flutter-action@v2
@@ -110,7 +138,7 @@ jobs:
       - if: env.KIND == 'js'
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ vars.NODE_VERSION || '20' }}
+          node-version: ${{ needs.detect.outputs.node }}
 
       - name: Decode keystore
         env:
@@ -258,7 +286,7 @@ jobs:
       - if: env.KIND == 'tauri' && hashFiles('package.json') != ''
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ vars.NODE_VERSION || '20' }}
+          node-version: ${{ needs.detect.outputs.node }}
 
       - name: Build Tauri app
         if: env.KIND == 'tauri'
